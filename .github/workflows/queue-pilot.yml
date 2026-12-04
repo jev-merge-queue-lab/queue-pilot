@@ -1,0 +1,60 @@
+name: Queue Pilot
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  guard:
+    name: Queue Pilot Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check signed GitHub event and synthetic PR metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+          with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
+              event = json.load(f)
+          repository = 'jev-merge-queue-lab/queue-pilot'
+          assert os.environ['GITHUB_REPOSITORY'] == repository
+          assert event['repository']['full_name'] == repository
+          if os.environ['GITHUB_EVENT_NAME'] == 'pull_request':
+              assert event['pull_request']['base']['ref'] == 'main'
+              print('Synthetic pre-queue check passed. This is not a Codex review.')
+              raise SystemExit(0)
+          assert os.environ['GITHUB_EVENT_NAME'] == 'merge_group'
+          group = event['merge_group']
+          assert event['action'] == 'checks_requested'
+          assert group['base_ref'] == 'refs/heads/main'
+          assert group['head_sha'] == os.environ['GITHUB_SHA']
+          match = re.fullmatch(r'refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)-[0-9a-f]+', group['head_ref'])
+          assert match, 'Unknown queue ref format; refusing'
+          def get(path):
+              req = urllib.request.Request('https://api.github.com/repos/' + repository + path, headers={
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                  'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
+              with urllib.request.urlopen(req, timeout=10) as res:
+                  return json.load(res)
+          number = int(match[1])
+          for attempt in range(2):
+              pr = get(f'/pulls/{number}')
+              assert pr['number'] == number and pr['state'] == 'open' and not pr['draft']
+              assert pr['base']['ref'] == 'main' and pr['base']['repo']['full_name'] == repository
+              for page in range(1, 11):
+                  events = get(f'/issues/{number}/timeline?per_page=100&page={page}')
+                  assert isinstance(events, list) and all('event' in item for item in events)
+                  if any(item['event'] == 'base_ref_changed' for item in events):
+                      raise SystemExit('Queue refused this PR because its target branch changed.')
+                  if len(events) < 100:
+                      break
+              else:
+                  raise SystemExit('History exceeds pilot validation limit; refusing.')
+          print('Queue verified the current PR and checked its branch-change history.')
+          PY
