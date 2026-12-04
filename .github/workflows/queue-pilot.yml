@@ -8,18 +8,19 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  issues: read
 jobs:
   guard:
     name: Queue Pilot Guard
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 9
     steps:
-      - name: Check signed GitHub event and synthetic PR metadata
+      - name: Verify GitHub event, PR origin and Codex Code Review
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import json, os, re, urllib.request
+          import json, os, re, time, urllib.request
           with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
               event = json.load(f)
           repository = 'jev-merge-queue-lab/queue-pilot'
@@ -43,7 +44,7 @@ jobs:
               with urllib.request.urlopen(req, timeout=10) as res:
                   return json.load(res)
           number = int(match[1])
-          for attempt in range(2):
+          def snapshot():
               pr = get(f'/pulls/{number}')
               assert pr['number'] == number and pr['state'] == 'open' and not pr['draft']
               assert pr['base']['ref'] == 'main' and pr['base']['repo']['full_name'] == repository
@@ -56,5 +57,55 @@ jobs:
                       break
               else:
                   raise SystemExit('History exceeds pilot validation limit; refusing.')
-          print('Queue verified the current PR and checked its branch-change history.')
+              return pr['head']['sha']
+          sha = snapshot()
+          assert re.fullmatch(r'[0-9a-f]{40}', sha)
+          comparison = get(f"/compare/{sha}...{group['head_sha']}")
+          assert comparison['merge_base_commit']['sha'] == sha, 'PR head is not part of this merge group.'
+          def review_state():
+              found = []
+              for page in range(1, 11):
+                  comments = get(f'/issues/{number}/comments?per_page=100&page={page}')
+                  assert isinstance(comments, list)
+                  for comment in comments:
+                      author = comment.get('user') or {}
+                      if (author.get('id'), author.get('login'), author.get('type')) != (
+                          199175422, 'chatgpt-codex-connector[bot]', 'Bot'):
+                          continue
+                      body = comment.get('body') or ''
+                      if '<!-- codex-pull-request-review-summary -->' not in body:
+                          continue
+                      markers = re.findall(r'^<!-- codex-review-state:v1 (\{[^\n]*\}) -->          PY
+, body, re.M)
+                      assert len(markers) == 1, 'Unknown Codex review format; refusing.'
+                      review = json.loads(markers[0]).get('code_review') or {}
+                      if review.get('commit_sha') == sha:
+                          found.append(review)
+                  if len(comments) < 100:
+                      break
+              else:
+                  raise SystemExit('Comment history exceeds pilot validation limit; refusing.')
+              if not found:
+                  return 'waiting'
+              assert len(found) == 1, 'Ambiguous Codex review; refusing.'
+              review = found[0]
+              if review.get('status') != 'completed':
+                  return 'waiting'
+              if review.get('has_any_findings') is False and review.get('has_unresolved_findings') is False:
+                  return 'clean'
+              return 'not-clean'
+          deadline = time.monotonic() + 360
+          print(f'Awaiting the official Codex Code Review for PR #{number}, commit {sha}.', flush=True)
+          while time.monotonic() < deadline:
+              result = review_state()
+              if result == 'not-clean':
+                  raise SystemExit('Codex did not issue a clean Code Review for this PR commit.')
+              if result == 'clean':
+                  assert snapshot() == sha, 'PR head changed while awaiting review.'
+                  assert review_state() == 'clean', 'Codex review changed; refusing.'
+                  print(f'Official Codex Code Review complete with no findings for PR #{number}, commit {sha}.')
+                  break
+              time.sleep(10)
+          else:
+              raise SystemExit('No completed Codex Code Review for this PR commit before the deadline.')
           PY
