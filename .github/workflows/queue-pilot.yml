@@ -75,8 +75,7 @@ jobs:
                       body = comment.get('body') or ''
                       if '<!-- codex-pull-request-review-summary -->' not in body:
                           continue
-                      markers = re.findall(r'^<!-- codex-review-state:v1 (\{[^\n]*\}) -->          PY
-, body, re.M)
+                      markers = re.findall(r'^<!-- codex-review-state:v1 (\{[^\n]*\}) -->$', body, re.M)
                       assert len(markers) == 1, 'Unknown Codex review format; refusing.'
                       review = json.loads(markers[0]).get('code_review') or {}
                       if review.get('commit_sha') == sha:
